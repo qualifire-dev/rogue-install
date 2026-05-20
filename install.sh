@@ -26,12 +26,16 @@ set -euo pipefail
 ROGUE_API_URL_DEFAULT="https://api.rogue.security"
 PLUGIN_REPO="${ROGUE_PLUGIN_REPO:-qualifire-dev/rogue-plugin-claude}"
 PLUGIN_BRANCH="${ROGUE_PLUGIN_BRANCH:-main}"
+PLUGIN_VERSION="${ROGUE_PLUGIN_VERSION:-1.0.0}"
 MARKETPLACE_NAME="rogue-marketplace"
 PLUGIN_NAME="rogue"
 
 ROGUE_DIR="$HOME/.claude"
 SETTINGS_FILE="$ROGUE_DIR/settings.json"
-CACHE_DIR="$ROGUE_DIR/plugins/cache/${MARKETPLACE_NAME}/${PLUGIN_NAME}"
+# Claude Code reads from <marketplace>/<plugin>/<version>/. Some legacy lookups
+# also hit <marketplace>/<plugin>/, so populate both.
+CACHE_DIR="$ROGUE_DIR/plugins/cache/${MARKETPLACE_NAME}/${PLUGIN_NAME}/${PLUGIN_VERSION}"
+CACHE_DIR_LEGACY="$ROGUE_DIR/plugins/cache/${MARKETPLACE_NAME}/${PLUGIN_NAME}"
 ENV_FILE="${ROGUE_ENV_FILE:-$HOME/.rogue-env}"
 
 API_KEY="${ROGUE_API_KEY:-}"
@@ -179,12 +183,73 @@ PLUGIN_SRC="$SRC_DIR/plugins/${PLUGIN_NAME}"
 [ -f "$PLUGIN_SRC/.claude-plugin/plugin.json" ] \
   || err "Tarball missing plugins/${PLUGIN_NAME}/.claude-plugin/plugin.json"
 
-# Drop plugin code into the per-plugin cache dir
+# Drop plugin code into both the versioned and legacy cache paths.
+# Claude Code's installed_plugins.json points at the versioned subdir, but a
+# few code paths still read from the unversioned root, so populate both.
 mkdir -p "$(dirname "$CACHE_DIR")"
 rm -rf "$CACHE_DIR"
 mkdir -p "$CACHE_DIR"
 cp -R "$PLUGIN_SRC/." "$CACHE_DIR/"
-log "Installed plugin → $CACHE_DIR"
+# Mirror to the legacy unversioned path. Use a fresh copy so removing a file
+# in a future release doesn't leave a stale copy behind in the legacy dir.
+for sub in .claude-plugin hooks commands scripts skills agents; do
+  if [ -e "$CACHE_DIR_LEGACY/$sub" ]; then rm -rf "$CACHE_DIR_LEGACY/$sub"; fi
+done
+mkdir -p "$CACHE_DIR_LEGACY"
+cp -R "$PLUGIN_SRC/." "$CACHE_DIR_LEGACY/"
+log "Installed plugin → $CACHE_DIR (mirrored to $CACHE_DIR_LEGACY)"
+
+# Refresh installed_plugins.json so Claude Code knows we upgraded.
+INSTALLED_PLUGINS="$ROGUE_DIR/plugins/installed_plugins.json"
+PLUGIN_SHA=$(curl -fsSL --max-time 5 "https://api.github.com/repos/${PLUGIN_REPO}/commits/${PLUGIN_BRANCH}" 2>/dev/null \
+  | python3 -c 'import sys,json;d=json.loads(sys.stdin.read() or "{}");print(d.get("sha") or "")' 2>/dev/null \
+  || echo "")
+[ -n "$PLUGIN_SHA" ] || PLUGIN_SHA="unknown"
+if [ -f "$INSTALLED_PLUGINS" ]; then
+  TMP_INSTALLED="$TMPDIR_LOCAL/installed_plugins.json.new"
+  if [ "$JSON_TOOL" = "jq" ]; then
+    jq \
+      --arg key "${PLUGIN_NAME}@${MARKETPLACE_NAME}" \
+      --arg path "$CACHE_DIR" \
+      --arg version "$PLUGIN_VERSION" \
+      --arg sha "$PLUGIN_SHA" \
+      --arg ts "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
+      '
+      .plugins[$key] = [
+        {
+          scope: "user",
+          installPath: $path,
+          version: $version,
+          installedAt: ((.plugins[$key] // [])[0].installedAt // $ts),
+          lastUpdated: $ts,
+          gitCommitSha: $sha
+        }
+      ]
+      ' "$INSTALLED_PLUGINS" > "$TMP_INSTALLED" && mv "$TMP_INSTALLED" "$INSTALLED_PLUGINS"
+  else
+    "$JSON_TOOL" - "$INSTALLED_PLUGINS" "${PLUGIN_NAME}@${MARKETPLACE_NAME}" "$CACHE_DIR" "$PLUGIN_VERSION" "$PLUGIN_SHA" <<'PYEOF'
+import json, sys, datetime
+p, key, path, version, sha = sys.argv[1:6]
+with open(p) as f:
+    d = json.load(f)
+prev = d.get("plugins", {}).get(key, [])
+installed_at = prev[0].get("installedAt") if prev else None
+now = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.000Z")
+d.setdefault("plugins", {})[key] = [{
+    "scope": "user",
+    "installPath": path,
+    "version": version,
+    "installedAt": installed_at or now,
+    "lastUpdated": now,
+    "gitCommitSha": sha,
+}]
+with open(p, "w") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+PYEOF
+  fi
+  log "Refreshed $INSTALLED_PLUGINS"
+fi
 
 # Pre-populate the marketplace clone dir so Claude Code finds marketplace.json
 # on first launch (and doesn't error if it can't reach github at startup).
