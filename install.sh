@@ -22,11 +22,18 @@ set -euo pipefail
 #   --name NAME         Actor display name (or env ROGUE_ACTOR_NAME)
 #   --api-url URL       Override Rogue API base URL (or env ROGUE_API_URL)
 #   --non-interactive   Fail instead of prompting for missing values
+#
+# Plugin tarball:
+#   macOS only today. Downloaded from GitHub Releases:
+#     https://github.com/qualifire-dev/rogue-plugin-claude/releases/latest
+#   Pin a specific tag with ROGUE_PLUGIN_VERSION=v1.0.0.
 
 ROGUE_API_URL_DEFAULT="https://api.rogue.security"
 PLUGIN_REPO="${ROGUE_PLUGIN_REPO:-qualifire-dev/rogue-plugin-claude}"
-PLUGIN_BRANCH="${ROGUE_PLUGIN_BRANCH:-main}"
-PLUGIN_VERSION="${ROGUE_PLUGIN_VERSION:-1.0.0}"
+# Set ROGUE_PLUGIN_VERSION to pin a specific release tag (e.g. v1.0.0).
+# Unset = always pull releases/latest.
+PLUGIN_VERSION_PIN="${ROGUE_PLUGIN_VERSION:-}"
+PLUGIN_VERSION="1.0.0"
 MARKETPLACE_NAME="rogue-marketplace"
 PLUGIN_NAME="rogue"
 
@@ -71,6 +78,14 @@ done
 for bin in curl tar; do
   command -v "$bin" >/dev/null 2>&1 || err "'$bin' is required but missing."
 done
+
+# ── Detect OS ────────────────────────────────────────────────────────────
+case "$(uname -s)" in
+  Darwin) OS=darwin ;;
+  Linux)  err "Linux support is not shipped yet. Track progress: https://github.com/${PLUGIN_REPO}/issues" ;;
+  *)      err "Unsupported platform: $(uname -s). macOS only today." ;;
+esac
+log "Platform: $OS"
 
 JSON_TOOL=""
 if command -v jq >/dev/null 2>&1; then
@@ -166,10 +181,17 @@ TARBALL="$TMPDIR_LOCAL/plugin.tar.gz"
 EXTRACT_DIR="$TMPDIR_LOCAL/extract"
 mkdir -p "$EXTRACT_DIR"
 
-TARBALL_URL="https://codeload.github.com/${PLUGIN_REPO}/tar.gz/refs/heads/${PLUGIN_BRANCH}"
-log "Downloading plugin: $TARBALL_URL"
+ASSET="rogue-plugin-claude-${OS}.tar.gz"
+if [ -n "$PLUGIN_VERSION_PIN" ]; then
+  TARBALL_URL="https://github.com/${PLUGIN_REPO}/releases/download/${PLUGIN_VERSION_PIN}/${ASSET}"
+  log "Downloading plugin (pinned ${PLUGIN_VERSION_PIN}): $TARBALL_URL"
+else
+  TARBALL_URL="https://github.com/${PLUGIN_REPO}/releases/latest/download/${ASSET}"
+  log "Downloading plugin (latest): $TARBALL_URL"
+fi
 curl -fsSL --max-time 60 -o "$TARBALL" "$TARBALL_URL" \
-  || err "Failed to download plugin from $TARBALL_URL"
+  || err "Failed to download plugin from $TARBALL_URL
+Releases: https://github.com/${PLUGIN_REPO}/releases"
 
 tar -xzf "$TARBALL" -C "$EXTRACT_DIR" \
   || err "Failed to extract plugin tarball"
@@ -201,7 +223,8 @@ log "Installed plugin → $CACHE_DIR (mirrored to $CACHE_DIR_LEGACY)"
 
 # Refresh installed_plugins.json so Claude Code knows we upgraded.
 INSTALLED_PLUGINS="$ROGUE_DIR/plugins/installed_plugins.json"
-PLUGIN_SHA=$(curl -fsSL --max-time 5 "https://api.github.com/repos/${PLUGIN_REPO}/commits/${PLUGIN_BRANCH}" 2>/dev/null \
+PLUGIN_REF="${PLUGIN_VERSION_PIN:-main}"
+PLUGIN_SHA=$(curl -fsSL --max-time 5 "https://api.github.com/repos/${PLUGIN_REPO}/commits/${PLUGIN_REF}" 2>/dev/null \
   | python3 -c 'import sys,json;d=json.loads(sys.stdin.read() or "{}");print(d.get("sha") or "")' 2>/dev/null \
   || echo "")
 [ -n "$PLUGIN_SHA" ] || PLUGIN_SHA="unknown"
