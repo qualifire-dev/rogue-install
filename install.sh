@@ -172,15 +172,29 @@ tar -xzf "$TARBALL" -C "$EXTRACT_DIR" \
 
 # GitHub tarball extracts as <repo>-<branch>/
 SRC_DIR=$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 -type d | head -1)
-[ -n "$SRC_DIR" ] && [ -d "$SRC_DIR/.claude-plugin" ] \
-  || err "Tarball did not contain a .claude-plugin/ directory"
+[ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/.claude-plugin/marketplace.json" ] \
+  || err "Tarball did not contain .claude-plugin/marketplace.json — repo layout has shifted"
 
+PLUGIN_SRC="$SRC_DIR/plugins/${PLUGIN_NAME}"
+[ -f "$PLUGIN_SRC/.claude-plugin/plugin.json" ] \
+  || err "Tarball missing plugins/${PLUGIN_NAME}/.claude-plugin/plugin.json"
+
+# Drop plugin code into the per-plugin cache dir
 mkdir -p "$(dirname "$CACHE_DIR")"
 rm -rf "$CACHE_DIR"
 mkdir -p "$CACHE_DIR"
-# Copy contents including dotfiles; trailing /. handles dotfile copy on macOS+Linux.
-cp -R "$SRC_DIR/." "$CACHE_DIR/"
+cp -R "$PLUGIN_SRC/." "$CACHE_DIR/"
 log "Installed plugin → $CACHE_DIR"
+
+# Pre-populate the marketplace clone dir so Claude Code finds marketplace.json
+# on first launch (and doesn't error if it can't reach github at startup).
+# Path convention: ~/.claude/plugins/marketplaces/<owner>-<repo>/
+MARKETPLACE_DIR="$ROGUE_DIR/plugins/marketplaces/$(printf '%s' "$PLUGIN_REPO" | tr '/' '-')"
+mkdir -p "$MARKETPLACE_DIR"
+rm -rf "$MARKETPLACE_DIR"
+mkdir -p "$(dirname "$MARKETPLACE_DIR")"
+cp -R "$SRC_DIR/." "$MARKETPLACE_DIR/"
+log "Installed marketplace catalog → $MARKETPLACE_DIR"
 
 # ── Update ~/.claude/settings.json ───────────────────────────────────────
 mkdir -p "$ROGUE_DIR"
